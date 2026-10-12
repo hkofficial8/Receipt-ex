@@ -1,0 +1,13 @@
+node_modules
+# Keep environment variables out of version control
+.env
+
+/generated/prisma
+
+# Prisma CLI skill packs installed for local agents. Not app code.
+.agents/
+.claude/
+.windsurf/
+
+# Real receipt photos contain personal data.
+samples/
