@@ -1,0 +1,58 @@
+// This is your Prisma schema file,
+// learn more about it in the docs: https://pris.ly/d/prisma-schema
+
+// Get a free hosted Postgres database in seconds: `npx create-db`
+
+generator client {
+  provider = "prisma-client"
+  output   = "../generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+/// How far synchronous processing got. PENDING is intentionally absent until a queue exists.
+enum ReceiptStatus {
+  PROCESSING
+  DONE
+  FAILED
+}
+
+model Receipt {
+  id        String        @id @default(uuid())
+  merchant  String?
+  date      DateTime?
+  /// Integer paise. 1 rupee = 100 paise. Null when unreadable.
+  subtotal  Int?
+  /// Integer paise. 1 rupee = 100 paise. Null when unreadable.
+  tax       Int?
+  /// Integer paise. 1 rupee = 100 paise. Null when unreadable.
+  total     Int?
+  createdAT DateTime      @default(now())
+  updatedAt DateTime      @updatedAt
+  /// Storage object key inside the private receipts bucket. Not a public URL.
+  imagePath String
+  /// PROCESSING until extraction is saved. FAILED keeps the image for a later retry.
+  status    ReceiptStatus @default(PROCESSING)
+  /// ExtractionError code when status is FAILED. Null otherwise.
+  errorCode String?
+  /// Anonymous browser id from the receipt_session cookie. Not a user account.
+  sessionId String
+
+  items ReceiptItem[]
+
+  @@index([sessionId])
+}
+
+model ReceiptItem {
+  id       String   @id @default(uuid())
+  name     String
+  /// Fractional quantities are real (for example 1.5 kg), so this stays decimal.
+  quantity Decimal?
+  /// Integer paise. 1 rupee = 100 paise. Null when unreadable.
+  price    Int?
+
+  receiptId String
+  receipt   Receipt @relation(fields: [receiptId], references: [id], onDelete: Cascade)
+}
