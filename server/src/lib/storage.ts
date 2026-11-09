@@ -11,6 +11,9 @@
 
 const STORAGE_TIMEOUT_MS = 15_000;
 
+/** How long a detail-page image link works. The bucket stays private. */
+export const SIGNED_URL_SECONDS = 600;
+
 export class StorageError extends Error {
   /**
    * Purpose: Mark a storage failure without leaking keys or response bodies to callers.
@@ -115,6 +118,89 @@ export async function deleteObject(key: string): Promise<void> {
   if (!response.ok && response.status !== 404) {
     throw new StorageError("Object storage delete failed");
   }
+}
+
+/**
+ * Purpose: Mint a short-lived URL for one private object.
+ * Called by: getReceiptForSession, only after the session owns the receipt.
+ * Data source: The storage key and the service-role key. The key never leaves the server.
+ * Awaits: One Storage sign HTTP call, up to 15 seconds. The detail request stays open while this runs.
+ * Downstream calls: POST /storage/v1/object/sign/{bucket}/{key}.
+ * Throws StorageError on timeout or a bad reply. The caller still returns the receipt, with no image URL.
+ */
+export async function createSignedUrl(key: string, expiresInSeconds = SIGNED_URL_SECONDS): Promise<string> {
+  const config = storageConfig();
+  let response: Response;
+  try {
+    response = await fetch(signUrl(config, key), {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${config.serviceRoleKey}`,
+        apikey: config.serviceRoleKey,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ expiresIn: expiresInSeconds }),
+      signal: AbortSignal.timeout(STORAGE_TIMEOUT_MS),
+    });
+  } catch (error) {
+    throw new StorageError("Object storage signing failed", error);
+  }
+
+  if (!response.ok) {
+    throw new StorageError("Object storage signing failed");
+  }
+
+  let body: unknown;
+  try {
+    body = await response.json();
+  } catch (error) {
+    throw new StorageError("Object storage signing failed", error);
+  }
+
+  const signedUrl = readSignedUrl(config.baseUrl, body);
+  if (signedUrl === null) {
+    throw new StorageError("Object storage signing failed");
+  }
+
+  return signedUrl;
+}
+
+/**
+ * Purpose: Turn Storage's sign response into an absolute URL.
+ * Called by: createSignedUrl, and by unit tests.
+ * Data source: The project base URL and the JSON body. Storage returns signedURL as a path.
+ * Awaits: Nothing.
+ * Downstream calls: None.
+ * Returns null when the body has no signed path.
+ */
+export function readSignedUrl(baseUrl: string, body: unknown): string | null {
+  if (typeof body !== "object" || body === null || !("signedURL" in body)) {
+    return null;
+  }
+
+  const signedURL = body.signedURL;
+  if (typeof signedURL !== "string" || signedURL.length === 0) {
+    return null;
+  }
+
+  if (signedURL.startsWith("https://") || signedURL.startsWith("http://")) {
+    return signedURL;
+  }
+
+  const path = signedURL.startsWith("/") ? signedURL : `/${signedURL}`;
+  return `${baseUrl}/storage/v1${path}`;
+}
+
+/**
+ * Purpose: Build the sign URL with each path segment encoded.
+ * Called by: createSignedUrl.
+ * Data source: The storage config and the object key.
+ * Awaits: Nothing.
+ * Downstream calls: None.
+ */
+function signUrl(config: StorageConfig, key: string): string {
+  const encodedKey = key.split("/").map(encodeURIComponent).join("/");
+  return `${config.baseUrl}/storage/v1/object/sign/${encodeURIComponent(config.bucket)}/${encodedKey}`;
 }
 
 /**

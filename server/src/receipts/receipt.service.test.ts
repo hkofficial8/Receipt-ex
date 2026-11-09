@@ -73,6 +73,7 @@ function fakeDeps(options?: {
           total: null,
           errorCode: null,
           createdAT: new Date("2026-10-12T00:00:00.000Z"),
+          editedAt: null,
           imagePath: input.imagePath,
           sessionId: input.sessionId,
           items: [],

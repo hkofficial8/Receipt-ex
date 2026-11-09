@@ -22,6 +22,7 @@ export type ReceiptRecord = {
   total: number | null;
   errorCode: string | null;
   createdAT: Date;
+  editedAt: Date | null;
   imagePath: string;
   sessionId: string;
   items: Array<{
@@ -43,12 +44,18 @@ export type ReceiptJson = {
   errorCode: string | null;
   retryable: boolean;
   createdAt: string;
+  editedAt: string | null;
   items: Array<{
     id: string;
     name: string;
     quantity: string | null;
     price: number | null;
   }>;
+};
+
+/** Detail only. The list does not sign an image URL for every row. */
+export type ReceiptDetailJson = ReceiptJson & {
+  imageUrl: string | null;
 };
 
 /**
@@ -70,6 +77,7 @@ export function toReceiptJson(receipt: ReceiptRecord): ReceiptJson {
     errorCode: receipt.errorCode,
     retryable: receipt.status === "FAILED" && receipt.errorCode !== null && retryableForCode(receipt.errorCode),
     createdAt: receipt.createdAT.toISOString(),
+    editedAt: receipt.editedAt === null ? null : receipt.editedAt.toISOString(),
     items: receipt.items.map((item) => ({
       id: item.id,
       name: item.name,
@@ -77,4 +85,15 @@ export function toReceiptJson(receipt: ReceiptRecord): ReceiptJson {
       price: item.price,
     })),
   };
+}
+
+/**
+ * Purpose: Add the signed image link to one detail response.
+ * Called by: getReceiptForSession, after the owner check and the sign call.
+ * Data source: The public receipt JSON and a URL, or null when signing failed.
+ * Awaits: Nothing.
+ * Downstream calls: toReceiptJson. imagePath and sessionId stay off the object.
+ */
+export function toReceiptDetailJson(receipt: ReceiptRecord, imageUrl: string | null): ReceiptDetailJson {
+  return { ...toReceiptJson(receipt), imageUrl };
 }

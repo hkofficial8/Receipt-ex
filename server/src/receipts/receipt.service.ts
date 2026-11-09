@@ -13,8 +13,14 @@ import { ExtractionError } from "../extraction/extraction.errors.js";
 import { extractReceipt } from "../extraction/extraction.service.js";
 import type { ExtractedReceipt } from "../extraction/extraction.schema.js";
 import { prisma } from "../lib/prisma.js";
-import { deleteObject, putObject } from "../lib/storage.js";
-import { toReceiptJson, type ReceiptJson, type ReceiptRecord } from "./receipt.presenter.js";
+import { createSignedUrl, deleteObject, putObject } from "../lib/storage.js";
+import {
+  toReceiptDetailJson,
+  toReceiptJson,
+  type ReceiptDetailJson,
+  type ReceiptJson,
+  type ReceiptRecord,
+} from "./receipt.presenter.js";
 
 export type UploadedImage = {
   buffer: Buffer;
@@ -299,16 +305,29 @@ export async function listReceiptsForSession(sessionId: string): Promise<Receipt
  * Purpose: Load one receipt when this browser owns it.
  * Called by: the detail controller.
  * Data source: Postgres, filtered by id and session id.
- * Awaits: prisma.receipt.findFirst. Null means missing or owned by someone else.
- * Downstream calls: toReceiptJson.
+ * Awaits: prisma.receipt.findFirst, then createSignedUrl when a row exists.
+ *   Null means missing or owned by someone else. The sign call is skipped in that case.
+ * Downstream calls: createSignedUrl, then toReceiptDetailJson.
+ * The detail request waits for the database read and, when the row exists, one Storage sign call.
+ * A failed sign still returns the receipt. The image area shows a placeholder.
  */
 export async function getReceiptForSession(
   sessionId: string,
   id: string,
-): Promise<ReceiptJson | null> {
+): Promise<ReceiptDetailJson | null> {
   const row = await prisma.receipt.findFirst({
     where: receiptOwnedBy(sessionId, id),
     include: { items: true },
   });
-  return row === null ? null : toReceiptJson(row);
+  if (row === null) {
+    return null;
+  }
+
+  try {
+    const imageUrl = await createSignedUrl(row.imagePath);
+    return toReceiptDetailJson(row, imageUrl);
+  } catch (error) {
+    console.error("Could not sign receipt image URL", { receiptId: row.id, error });
+    return toReceiptDetailJson(row, null);
+  }
 }
