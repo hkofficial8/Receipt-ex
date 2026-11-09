@@ -39,6 +39,9 @@ model Receipt {
   errorCode String?
   /// Anonymous browser id from the receipt_session cookie. Not a user account.
   sessionId String
+  /// Set when this browser saves a correction. Null means the extracted values are untouched.
+  /// updatedAt also changes when extraction finishes, so it cannot mean "edited by a person".
+  editedAt  DateTime?
 
   items ReceiptItem[]
 

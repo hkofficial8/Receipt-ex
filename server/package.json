@@ -6,7 +6,7 @@
   "main": "index.js",
   "scripts": {
     "dev": "tsx watch src/index.ts",
-    "test": "tsx --test src/utils/money.test.ts src/extraction/extraction.parse.test.ts src/session.test.ts src/receipts/receipt.presenter.test.ts src/receipts/receipt.service.test.ts src/receipts/receipts.controller.test.ts",
+    "test": "tsx --test src/utils/money.test.ts src/lib/storage.test.ts src/extraction/extraction.parse.test.ts src/session.test.ts src/receipts/receipt.presenter.test.ts src/receipts/receipt.service.test.ts src/receipts/receipt.update.test.ts src/receipts/receipts.controller.test.ts ../client/src/lib/money.test.ts",
     "extract:try": "tsx scripts/try-extraction.ts"
   },
   "keywords": [],
