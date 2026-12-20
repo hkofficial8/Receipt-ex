@@ -9,10 +9,10 @@
  * responseFormat; that field is on a different config and is marked unsupported for the Gemini API.
  */
 
-import { GoogleGenAI } from "@google/genai";
+import { GoogleGenAI, ThinkingLevel } from "@google/genai";
 import { ExtractionError } from "../extraction/extraction.errors.js";
 
-const DEFAULT_MODEL = "gemini-3.8-flash";
+const DEFAULT_MODEL = "gemini-3.5-flash-lite";
 
 export type GeminiTextResult = {
   text: string | undefined;
@@ -80,10 +80,10 @@ export async function requestReceiptExtraction(input: {
       },
     ],
     config: {
-      temperature: 0,
       maxOutputTokens: 4096,
-      // A thinking model spends this budget before the JSON. 0 keeps the receipt text from being cut off.
-      thinkingConfig: { thinkingBudget: 0 },
+      // gemini-3.5-flash-lite rejects thinkingBudget, including 0, with HTTP 400.
+      // MINIMAL is the documented level for structured JSON extraction. temperature is omitted because this model ignores it.
+      thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
       responseMimeType: "application/json",
       responseJsonSchema: input.responseJsonSchema,
       abortSignal: AbortSignal.timeout(input.timeoutMs),

@@ -10,10 +10,11 @@ import { ACCEPTED_TYPES, useReceiptUpload, type UploadState } from "@/hooks/use-
 import { useUploadBridge } from "@/lib/upload-bridge"
 
 /**
- * Purpose: The upload screen. A saved receipt is opened on the history page.
+ * Purpose: The upload screen. On HTTP 202, navigates to /receipts/:id where polling tracks extraction.
  * Called by: the / route.
  * Data source: useReceiptUpload.
- * Awaits: Nothing directly. The hook owns the upload request, which stays open while Gemini runs.
+ * Awaits: Nothing directly. The hook waits on POST /api/receipts (storage, insert, and enqueue), not Gemini.
+ * Downstream calls: useReceiptUpload, navigate, UploadDropzone, Workspace.
  */
 export function UploadPage() {
   const navigate = useNavigate()
@@ -118,8 +119,6 @@ export function UploadPage() {
                 state={state}
                 previewUrl={previewUrl}
                 onRetry={upload.retry}
-                onCheckAgain={upload.checkAgain}
-                onViewReceipt={(id) => navigate(`/receipts/${id}`)}
                 onUploadAnother={upload.reset}
               />
             </div>
@@ -138,32 +137,20 @@ type WorkspaceProps = {
   state: Exclude<UploadState, { phase: "idle" }>
   previewUrl: string | null
   onRetry: () => void
-  onCheckAgain: () => void
-  onViewReceipt: (id: string) => void
   onUploadAnother: () => void
 }
 
 /**
- * Purpose: Show the processing card, or the unfinished-save card. A finished receipt is not rendered here.
+ * Purpose: Show the uploading card while POST /api/receipts is in flight, or the error card if it failed.
  * Called by: UploadPage, in place of the dropzone.
  * Data source: UploadState from useReceiptUpload.
+ * Awaits: Nothing itself. The browser is waiting on POST /api/receipts in useReceiptUpload.
+ * Downstream calls: ProcessingCard or ReceiptError.
  */
-function Workspace({ state, previewUrl, onRetry, onCheckAgain, onViewReceipt, onUploadAnother }: WorkspaceProps) {
+function Workspace({ state, previewUrl, onRetry, onUploadAnother }: WorkspaceProps) {
   switch (state.phase) {
     case "uploading":
       return <ProcessingCard file={state.file} previewUrl={previewUrl} />
-    case "incomplete":
-      return (
-        <ReceiptError
-          kind="incomplete"
-          message={state.message}
-          previewUrl={previewUrl}
-          checking={state.checking}
-          onCheckAgain={onCheckAgain}
-          onViewReceipt={() => onViewReceipt(state.id)}
-          onUploadAnother={onUploadAnother}
-        />
-      )
     case "requestError":
       return (
         <ReceiptError

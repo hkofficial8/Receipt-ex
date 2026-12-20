@@ -1,19 +1,19 @@
 /**
- * Purpose: Run one synchronous upload: store the image, insert PROCESSING, await Gemini, save DONE or FAILED.
- * Called by: createReceipt. A later worker can call the same finish step with bytes loaded from storage.
- * Data source: The in-memory image, the session id, then Storage, Postgres, and extractReceipt.
- * Awaits: Storage upload (up to 15 seconds), one insert, then Gemini (up to 60 seconds inside extractReceipt), then one save.
- *   The HTTP request stays open for that whole chain. Node's event loop is free to serve other requests while those awaits run.
- * Downstream calls: putObject, Prisma, extractReceipt, and deleteObject only when the insert fails after a successful upload.
+ * Purpose: Run the upload handoff (store image, insert PENDING row, enqueue job) and provide receipt DB helpers.
+ * Called by: receipts.controller.ts for HTTP routes, and queue/receipt.worker.ts for saveDone and saveFailed.
+ * Data source: The in-memory image, the session id, Storage, Postgres, and the BullMQ receipt queue.
+ * Awaits: processUpload awaits Storage upload (up to 15 seconds), one Postgres insert, and enqueueReceipt
+ *   (fail-fast against Redis, about 3 seconds). It does NOT wait on Gemini; extraction runs later in the worker.
+ *   Node's event loop remains free to serve other requests while those awaits run.
+ * Downstream calls: putObject, Prisma, enqueueReceipt, and deleteObject only when the insert fails after a successful upload.
  * This module does not import Express.
  */
 
 import { randomUUID } from "node:crypto";
-import { ExtractionError } from "../extraction/extraction.errors.js";
-import { extractReceipt } from "../extraction/extraction.service.js";
 import type { ExtractedReceipt } from "../extraction/extraction.schema.js";
 import { prisma } from "../lib/prisma.js";
 import { createSignedUrl, deleteObject, putObject } from "../lib/storage.js";
+import { enqueueReceipt } from "../queue/receipt.queue.js";
 import {
   toReceiptDetailJson,
   toReceiptJson,
@@ -28,14 +28,14 @@ export type UploadedImage = {
 };
 
 export type ProcessUploadResult =
-  | { outcome: "created"; receipt: ReceiptJson }
-  | { outcome: "incomplete"; id: string; status: "PROCESSING" }
+  | { outcome: "queued"; id: string; status: "PENDING" }
   | { outcome: "not_saved" };
 
-type CreateProcessingInput = {
+type CreatePendingInput = {
   id: string;
   sessionId: string;
   imagePath: string;
+  mimeType: string;
 };
 
 export type ProcessDeps = {
@@ -43,40 +43,39 @@ export type ProcessDeps = {
     putObject: typeof putObject;
     deleteObject: typeof deleteObject;
   };
-  extract: typeof extractReceipt;
   db: {
-    createProcessing: (input: CreateProcessingInput) => Promise<void>;
-    saveDone: (id: string, extracted: ExtractedReceipt) => Promise<ReceiptRecord>;
-    saveFailed: (id: string, errorCode: string) => Promise<ReceiptRecord>;
+    createPending: (input: CreatePendingInput) => Promise<void>;
   };
+  enqueue: typeof enqueueReceipt;
 };
 
 /**
- * Purpose: Insert the PROCESSING row that owns this upload.
+ * Purpose: Insert the PENDING row that owns this upload before the worker processes it.
  * Called by: processUpload, after the image is in storage.
- * Data source: The generated id, the session id, and the storage key.
- * Awaits: One Prisma insert. On failure the caller deletes the object and Gemini is not called.
+ * Data source: The generated id, the session id, the storage key, and the uploaded MIME type.
+ * Awaits: One Prisma insert. On failure the caller deletes the object and does not enqueue a job.
  * Downstream calls: prisma.receipt.create.
  */
-async function createProcessing(input: CreateProcessingInput): Promise<void> {
+async function createPending(input: CreatePendingInput): Promise<void> {
   await prisma.receipt.create({
     data: {
       id: input.id,
       sessionId: input.sessionId,
       imagePath: input.imagePath,
-      status: "PROCESSING",
+      mimeType: input.mimeType,
+      status: "PENDING",
     },
   });
 }
 
 /**
  * Purpose: Save extracted fields and line items, and mark the row DONE.
- * Called by: processUpload, after extractReceipt resolves. Retried once, so this write is safe to run twice.
+ * Called by: queue/receipt.worker.ts, after extractReceipt resolves. Safe to run twice without duplicating items.
  * Data source: The extracted receipt. If the row is already DONE, the existing row is returned.
- * Awaits: One Prisma transaction. A failure leaves the row PROCESSING when both attempts fail.
+ * Awaits: One Prisma transaction. A failure leaves the row PROCESSING so the worker retry/failure path handles it.
  * Downstream calls: prisma.$transaction.
  */
-async function saveDone(id: string, extracted: ExtractedReceipt): Promise<ReceiptRecord> {
+export async function saveDone(id: string, extracted: ExtractedReceipt): Promise<ReceiptRecord> {
   return prisma.$transaction(async (tx) => {
     const current = await tx.receipt.findUnique({ where: { id } });
     if (!current) {
@@ -116,12 +115,12 @@ async function saveDone(id: string, extracted: ExtractedReceipt): Promise<Receip
 
 /**
  * Purpose: Mark a receipt FAILED and store the extraction error code. The image is left in place.
- * Called by: processUpload, when extractReceipt throws ExtractionError. Retried once.
+ * Called by: queue/receipt.worker.ts, when extraction fails permanently or on the final attempt.
  * Data source: The receipt id and the error code. A row that is already FAILED is returned as-is.
- * Awaits: One update, then one read. Throws if the row is still not FAILED, so the caller can retry.
+ * Awaits: One update, then one read. Throws if the row is still not FAILED, so the caller can handle it.
  * Downstream calls: prisma.receipt.updateMany and findUnique.
  */
-async function saveFailed(id: string, errorCode: string): Promise<ReceiptRecord> {
+export async function saveFailed(id: string, errorCode: string): Promise<ReceiptRecord> {
   await prisma.receipt.updateMany({
     where: { id, status: "PROCESSING" },
     data: { status: "FAILED", errorCode },
@@ -140,16 +139,17 @@ async function saveFailed(id: string, errorCode: string): Promise<ReceiptRecord>
 
 const defaultDeps: ProcessDeps = {
   storage: { putObject, deleteObject },
-  extract: extractReceipt,
-  db: { createProcessing, saveDone, saveFailed },
+  db: { createPending },
+  enqueue: enqueueReceipt,
 };
 
 /**
- * Purpose: Run the upload lifecycle and report whether a row was saved.
- * Called by: createReceipt. Tests pass fake storage, database, and extract functions.
- * Data source: The image buffer and the session id.
- * Awaits: putObject, createProcessing, extractReceipt, then saveDone or saveFailed.
- * Downstream calls: Those deps. deleteObject runs only when the insert fails after a successful upload.
+ * Purpose: Store an uploaded image, insert its PENDING receipt row, and enqueue background extraction.
+ * Called by: createReceipt in receipts.controller.ts. Tests pass fake storage, database, and enqueue functions.
+ * Data source: The uploaded image buffer + MIME type and the browser's session id.
+ * Awaits: putObject (up to 15 seconds), createPending (Postgres insert), and enqueueReceipt (fail-fast, about 3 seconds).
+ *   Does not wait on Gemini. If enqueue fails, logs the error and still returns queued because the row exists in Postgres.
+ * Downstream calls: deps.storage.putObject, deps.db.createPending, deps.enqueue, and deleteStoredObject only if the insert fails.
  */
 export async function processUpload(
   file: UploadedImage,
@@ -167,7 +167,12 @@ export async function processUpload(
       mimeType: file.mimeType,
     });
     stored = true;
-    await deps.db.createProcessing({ id, sessionId, imagePath });
+    await deps.db.createPending({
+      id,
+      sessionId,
+      imagePath,
+      mimeType: file.mimeType,
+    });
   } catch (error) {
     if (stored) {
       await deleteStoredObject(deps, imagePath);
@@ -177,74 +182,15 @@ export async function processUpload(
   }
 
   try {
-    return await finishExtraction(deps, id, file);
+    await deps.enqueue(id);
   } catch (error) {
-    console.error("Receipt outcome was not saved", { receiptId: id, error });
-    return { outcome: "incomplete", id, status: "PROCESSING" };
-  }
-}
-
-/**
- * Purpose: Call Gemini with the buffer already in memory, then persist DONE or FAILED.
- * Called by: processUpload, after the PROCESSING row exists.
- * Data source: The same bytes Multer held. Phase 1 does not download the object back.
- * Awaits: extractReceipt (Gemini, up to 60 seconds), then one database save with a single retry.
- * Downstream calls: deps.extract, deps.db.saveDone, deps.db.saveFailed.
- * A database failure after the row exists returns incomplete. It does not call Gemini again.
- */
-async function finishExtraction(
-  deps: ProcessDeps,
-  id: string,
-  file: UploadedImage,
-): Promise<ProcessUploadResult> {
-  let extracted: ExtractedReceipt;
-  try {
-    extracted = await deps.extract(file.buffer, file.mimeType);
-  } catch (error) {
-    if (!(error instanceof ExtractionError)) {
-      console.error("Unexpected extraction failure", { receiptId: id, error });
-      return { outcome: "incomplete", id, status: "PROCESSING" };
-    }
-
-    try {
-      const row = await writeOnceThenRetry(() => deps.db.saveFailed(id, error.code));
-      return { outcome: "created", receipt: toReceiptJson(row) };
-    } catch (saveError) {
-      console.error("Failed to mark receipt FAILED", {
-        receiptId: id,
-        code: error.code,
-        saveError,
-      });
-      return { outcome: "incomplete", id, status: "PROCESSING" };
-    }
+    console.error("Failed to enqueue receipt job; recovery will retry later", {
+      receiptId: id,
+      error,
+    });
   }
 
-  try {
-    const row = await writeOnceThenRetry(() => deps.db.saveDone(id, extracted));
-    return { outcome: "created", receipt: toReceiptJson(row) };
-  } catch (error) {
-    console.error("Failed to save extraction", { receiptId: id, error });
-    return { outcome: "incomplete", id, status: "PROCESSING" };
-  }
-}
-
-/**
- * Purpose: Try a database write a second time when the first attempt throws.
- * Called by: finishExtraction, for saveDone and saveFailed.
- * Data source: The write function. saveDone and saveFailed are safe to repeat.
- * Awaits: The write, and a second write only when the first throws.
- * Downstream calls: Whatever write calls.
- */
-async function writeOnceThenRetry<T>(write: () => Promise<T>): Promise<T> {
-  try {
-    return await write();
-  } catch (firstError) {
-    try {
-      return await write();
-    } catch (secondError) {
-      throw secondError ?? firstError;
-    }
-  }
+  return { outcome: "queued", id, status: "PENDING" };
 }
 
 /**

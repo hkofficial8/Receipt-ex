@@ -1,4 +1,30 @@
-node_modules
+# Dependencies and build output
+node_modules/
+dist/
+dist-ssr/
 
-# Local learning notes. Stay on this machine only.
+# Secrets and local env files. Keep example files tracked.
+.env
+.env.*
+!.env.example
+**/.env
+**/.env.*
+!**/.env.example
+*.local
+
+# Cursor / agent / editor internals
+.cursor/
+.cursorrules
+AGENTS.md
+CLAUDE.md
+instructions*.mdc
+**/.agents/
+**/.claude/
+**/.windsurf/
+**/skills-lock.json
+*.canvas.tsx
+
+# Local learning notes, study sheets, and planning docs
 DEV_LOG.md
+PREPARE.md
+QUEUE_DESIGN.md

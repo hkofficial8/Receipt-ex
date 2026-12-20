@@ -70,6 +70,8 @@ const EXTRACTION_MESSAGES: Record<string, string> = {
   INVALID_JSON: "The AI model returned an unreadable answer.",
   SCHEMA_VALIDATION_FAILED: "The details read from this image did not look like a valid receipt.",
   UNSUPPORTED_INPUT: "This file type could not be processed.",
+  WORKER_STALLED: "Background processing stopped unexpectedly before finishing this receipt.",
+  WORKER_FAILED: "Background processing failed after retrying this receipt.",
 }
 
 /**

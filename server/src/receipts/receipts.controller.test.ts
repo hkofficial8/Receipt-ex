@@ -20,23 +20,16 @@ const receipt: ReceiptJson = {
 };
 
 describe("uploadResponse", () => {
-  it("returns 201 with the receipt when the row was saved", () => {
-    const response = uploadResponse({ outcome: "created", receipt });
-    assert.equal(response.statusCode, 201);
-    assert.equal(response.body, receipt);
-  });
-
-  it("returns 500 with the id when the row exists but the outcome was not saved", () => {
+  it("returns 202 with id and PENDING status when the upload is queued", () => {
     const response = uploadResponse({
-      outcome: "incomplete",
+      outcome: "queued",
       id: receipt.id,
-      status: "PROCESSING",
+      status: "PENDING",
     });
-    assert.equal(response.statusCode, 500);
+    assert.equal(response.statusCode, 202);
     assert.deepEqual(response.body, {
-      error: "The receipt was saved, but its final result could not be stored",
       id: receipt.id,
-      status: "PROCESSING",
+      status: "PENDING",
     });
   });
 

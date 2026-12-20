@@ -1,6 +1,9 @@
 import "dotenv/config";
 import express from "express";
 import cors from "cors";
+import { closeReceiptQueue } from "./queue/receipt.queue.js";
+import { startReceiptWorker } from "./queue/receipt.worker.js";
+import { startReceiptRecovery } from "./queue/recovery.js";
 import { createReceipt, getReceipt, listReceipts, readUpdateBody, updateReceipt } from "./receipts/receipts.controller.js";
 import { uploadImage } from "./receipts/upload.js";
 import { attachSession } from "./session.js";
@@ -67,6 +70,69 @@ receipts.patch("/:id", readUpdateBody, updateReceipt);
 receipts.post("/", uploadImage, createReceipt);
 app.use("/api/receipts", receipts);
 
-app.listen(PORT, () => {
+let receiptWorker: ReturnType<typeof startReceiptWorker> | null = null;
+try {
+  receiptWorker = startReceiptWorker();
+} catch (error) {
+  console.error("Receipt worker could not start; HTTP server will still listen", error);
+}
+
+let receiptRecovery: ReturnType<typeof startReceiptRecovery> | null = null;
+try {
+  receiptRecovery = startReceiptRecovery();
+} catch (error) {
+  console.error("Receipt recovery could not start; HTTP server will still listen", error);
+}
+
+const server = app.listen(PORT, () => {
   console.log(`Server is running at http://localhost:${PORT}`);
+});
+
+let shuttingDown = false;
+
+/**
+ * Purpose: Gracefully stop the recovery timer, stop accepting HTTP connections, wait for the worker to finish or release active jobs, then close the queue connection.
+ * Called by: Node SIGTERM and SIGINT signal handlers registered below.
+ * Data source: Module-level receiptRecovery, receiptWorker, and HTTP server instances.
+ * Awaits: receiptWorker.close() (so an in-flight job can finish or be released instead of stalling), then closeReceiptQueue().
+ *   process.exit is never called before worker.close() resolves.
+ * Downstream calls: receiptRecovery.stop, server.close, receiptWorker.close, closeReceiptQueue, process.exit.
+ */
+async function shutdown(signal: NodeJS.Signals): Promise<void> {
+  if (shuttingDown) {
+    return;
+  }
+  shuttingDown = true;
+  console.log(`Received ${signal}; shutting down receipt recovery, worker, and queue`);
+
+  receiptRecovery?.stop();
+  server.close();
+
+  let exitCode = 0;
+
+  if (receiptWorker) {
+    try {
+      await receiptWorker.close();
+    } catch (error) {
+      exitCode = 1;
+      console.error("Error closing receipt worker", error);
+    }
+  }
+
+  try {
+    await closeReceiptQueue();
+  } catch (error) {
+    exitCode = 1;
+    console.error("Error closing receipt queue", error);
+  }
+
+  process.exit(exitCode);
+}
+
+process.once("SIGTERM", () => {
+  void shutdown("SIGTERM");
+});
+
+process.once("SIGINT", () => {
+  void shutdown("SIGINT");
 });

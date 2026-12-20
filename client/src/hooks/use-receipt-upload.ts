@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react"
-import { getReceipt, uploadReceipt } from "@/lib/api"
+import { uploadReceipt } from "@/lib/api"
 
 /** Same rules as server/src/receipts/upload.ts. The server still checks; this only saves a wasted request. */
 export const ACCEPTED_TYPES = ["image/jpeg", "image/png", "image/webp", "image/heic", "image/heif"]
@@ -7,15 +7,12 @@ export const MAX_FILE_BYTES = 5 * 1024 * 1024
 
 /**
  * The upload page only keeps states that belong there.
- * A 201 leaves this page. DONE and FAILED are shown on /receipts/:id.
+ * A 202 leaves this page and opens /receipts/:id, which polls until DONE or FAILED.
  */
 export type UploadState =
   | { phase: "idle"; notice: string | null }
   | { phase: "uploading"; file: File }
-  | { phase: "incomplete"; id: string; message: string; checking: boolean; file: File | null }
   | { phase: "requestError"; message: string; file: File | null }
-
-const STILL_MISSING = "This receipt was saved, but its result is still missing."
 
 /**
  * Purpose: Validate a picked file before any network call.
@@ -37,10 +34,11 @@ function validateFile(file: File): string | null {
 /**
  * Purpose: Own the upload flow on the upload page.
  * Called by: UploadPage.
- * Data source: Files from the dropzone.
- * Awaits: uploadReceipt (up to about a minute) and getReceipt for "Check again".
- *   While waiting, phase is "uploading" or checking is true, so the UI can show a spinner.
- * Downstream calls: lib/api. onCreated runs only for a saved DONE or FAILED receipt, so the page can navigate.
+ * Data source: Files from the dropzone or header button.
+ * Awaits: uploadReceipt, which waits on POST /api/receipts (storage write, Postgres insert, and enqueue)
+ *   for up to 30 seconds. The browser does not wait on Gemini here; phase is "uploading" while the POST
+ *   is in flight so the UI shows a spinner.
+ * Downstream calls: uploadReceipt in lib/api, then onCreated(id) on HTTP 202 to navigate to /receipts/:id.
  */
 export function useReceiptUpload(onCreated: (id: string) => void) {
   const [state, setState] = useState<UploadState>({ phase: "idle", notice: null })
@@ -64,10 +62,12 @@ export function useReceiptUpload(onCreated: (id: string) => void) {
   }, [file])
 
   /**
-   * Purpose: Send a file and move to the result state the server's reply describes.
+   * Purpose: Send a file to POST /api/receipts and either navigate on 202 or show a request error.
    * Called by: choose (new file) and retry (same file, same preview URL).
-   * Awaits: uploadReceipt. The request stays open while the server runs Gemini.
-   * Downstream calls: onCreated when the reply is 201, which navigates away. A 500 with an id stays here.
+   * Data source: The validated File object.
+   * Awaits: uploadReceipt. The browser waits only for storage, the PENDING insert, and queue enqueue
+   *   (capped at 30 seconds), not for Gemini extraction.
+   * Downstream calls: uploadReceipt, then onCreated(result.id) on 202 to open /receipts/:id.
    */
   const send = useCallback(
     async (file: File) => {
@@ -79,14 +79,11 @@ export function useReceiptUpload(onCreated: (id: string) => void) {
         return
       }
 
-      if (result.kind === "receipt") {
-        onCreated(result.receipt.id)
+      if (result.kind === "queued") {
+        onCreated(result.id)
         return
       }
-      if (result.kind === "incomplete") {
-        setState({ phase: "incomplete", id: result.id, message: result.message, checking: false, file })
-        return
-      }
+
       setState({ phase: "requestError", message: result.message, file })
     },
     [onCreated],
@@ -95,7 +92,9 @@ export function useReceiptUpload(onCreated: (id: string) => void) {
   /**
    * Purpose: Accept a file from the dropzone or header button.
    * Called by: UploadDropzone and the header, through UploadPage.
+   * Data source: The picked File.
    * Awaits: send, after the file passes validation. A rejected file never leaves the browser.
+   * Downstream calls: validateFile, then send.
    */
   const choose = useCallback(
     (file: File) => {
@@ -111,8 +110,10 @@ export function useReceiptUpload(onCreated: (id: string) => void) {
 
   /**
    * Purpose: Upload the same file again after a request failure.
-   * Called by: the Try again button.
-   * Awaits: send. This creates a new receipt row, because the server has no retry route.
+   * Called by: the Try again button on ReceiptError.
+   * Data source: state.file held in memory from the failed attempt.
+   * Awaits: send. This starts a new POST /api/receipts because nothing was queued on error.
+   * Downstream calls: send.
    */
   const retry = useCallback(() => {
     if (state.phase === "idle" || state.file === null) {
@@ -122,42 +123,16 @@ export function useReceiptUpload(onCreated: (id: string) => void) {
   }, [send, state])
 
   /**
-   * Purpose: Load the saved row again after a 500 that included an id.
-   * Called by: the Check again button.
-   * Awaits: getReceipt, one detail read. DONE or FAILED navigates away. PROCESSING stays on this card.
-   * Downstream calls: getReceipt, then onCreated when the receipt has a final status.
-   */
-  const checkAgain = useCallback(async () => {
-    if (state.phase !== "incomplete") {
-      return
-    }
-    const requestId = ++requestCounter.current
-    const current = state
-    setState({ ...current, checking: true })
-
-    const result = await getReceipt(current.id)
-    if (requestId !== requestCounter.current) {
-      return
-    }
-    if (result.ok && (result.data.status === "DONE" || result.data.status === "FAILED")) {
-      onCreated(result.data.id)
-      return
-    }
-    if (result.ok) {
-      setState({ ...current, checking: false, message: STILL_MISSING })
-      return
-    }
-    setState({ ...current, checking: false, message: result.message })
-  }, [onCreated, state])
-
-  /**
    * Purpose: Clear the error and go back to the empty dropzone.
-   * Called by: the Upload another button.
+   * Called by: the Upload another button on ReceiptError.
+   * Data source: None.
+   * Awaits: Nothing.
+   * Downstream calls: None.
    */
   const reset = useCallback(() => {
     requestCounter.current += 1
     setState({ phase: "idle", notice: null })
   }, [])
 
-  return { state, previewUrl, choose, retry, checkAgain, reset }
+  return { state, previewUrl, choose, retry, reset }
 }

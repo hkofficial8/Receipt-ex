@@ -1,19 +1,16 @@
-import { CircleAlert, FileText, Loader2, Plus, RotateCw, WifiOff, type LucideIcon } from "lucide-react"
+import { CircleAlert, Plus, RotateCw, WifiOff, type LucideIcon } from "lucide-react"
 import { ReceiptPreview } from "@/components/receipt-preview"
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
 import { Button } from "@/components/ui/button"
 import { Card } from "@/components/ui/card"
 
-export type ReceiptErrorKind = "extractionFailed" | "incomplete" | "requestError"
+export type ReceiptErrorKind = "extractionFailed" | "requestError"
 
 type ReceiptErrorProps = {
   kind: ReceiptErrorKind
   message: string
   previewUrl: string | null
-  checking?: boolean
   onRetry?: () => void
-  onCheckAgain?: () => void
-  onViewReceipt?: () => void
   onUploadAnother: () => void
 }
 
@@ -21,11 +18,6 @@ const COPY: Record<ReceiptErrorKind, { title: string; detail: string; icon: Luci
   extractionFailed: {
     title: "We couldn't read this receipt",
     detail: "The image was saved. Retrying uploads it again as a new receipt.",
-    icon: CircleAlert,
-  },
-  incomplete: {
-    title: "Result not stored",
-    detail: "The image is saved, but this is not a finished extraction. Open the receipt or load it again.",
     icon: CircleAlert,
   },
   requestError: {
@@ -38,22 +30,19 @@ const COPY: Record<ReceiptErrorKind, { title: string; detail: string; icon: Luci
 const NO_RETRY_DETAIL = "The image was saved. Upload the photo again to try once more."
 
 /**
- * Purpose: Explain a failed or unfinished upload and offer the right next step.
- * Called by: UploadPage for an unfinished save or a request error, and ReceiptsPage for FAILED or PROCESSING.
- * Data source: The message from the server or lib/api, and which actions are possible.
- * Awaits: Nothing itself. "Check again" shows a spinner while useReceiptUpload awaits getReceipt.
+ * Purpose: Explain a failed upload or failed extraction and offer the next step.
+ * Called by: UploadPage for a POST request error, and ReceiptsPage for a FAILED receipt.
+ * Data source: The error message from lib/api or format.ts, plus previewUrl.
+ * Awaits: Nothing itself.
+ * Downstream calls: ReceiptPreview, Alert, Button, onRetry, onUploadAnother.
  *
- * Retry only appears when the caller passes onRetry, which App does only for retryable
- * failures where the original file is still in memory.
+ * Retry only appears when the caller passes onRetry (for a failed upload where the File is still in memory).
  */
 export function ReceiptError({
   kind,
   message,
   previewUrl,
-  checking = false,
   onRetry,
-  onCheckAgain,
-  onViewReceipt,
   onUploadAnother,
 }: ReceiptErrorProps) {
   const { title, icon: Icon } = COPY[kind]
@@ -83,18 +72,6 @@ export function ReceiptError({
             <Plus strokeWidth={2} />
             Upload another
           </Button>
-          {onCheckAgain && (
-            <Button variant="outline" size="sm" onClick={onCheckAgain} disabled={checking} className="rounded-lg">
-              {checking ? <Loader2 className="animate-spin" strokeWidth={2} /> : <RotateCw strokeWidth={2} />}
-              {checking ? "Checking" : "Check again"}
-            </Button>
-          )}
-          {onViewReceipt && (
-            <Button size="sm" onClick={onViewReceipt} className="rounded-lg">
-              <FileText strokeWidth={2} />
-              View saved receipt
-            </Button>
-          )}
           {onRetry && (
             <Button size="sm" onClick={onRetry} className="rounded-lg">
               <RotateCw strokeWidth={2} />

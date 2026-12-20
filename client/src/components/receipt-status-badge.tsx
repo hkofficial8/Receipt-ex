@@ -1,24 +1,25 @@
-import { Check, CircleAlert, Clock } from "lucide-react"
+import { Check, CircleAlert, Clock, Loader2, type LucideIcon } from "lucide-react"
 import { Badge } from "@/components/ui/badge"
 import { cn } from "@/lib/utils"
 import type { ReceiptStatus } from "@/types/receipt"
 
-const STATUS = {
+const STATUS: Record<ReceiptStatus, { label: string; icon: LucideIcon; className: string }> = {
+  PENDING: { label: "Queued", icon: Clock, className: "text-muted-foreground" },
+  PROCESSING: {
+    label: "Reading receipt",
+    icon: Loader2,
+    className: "text-foreground [&>svg]:animate-spin [&>svg]:text-brand",
+  },
   DONE: { label: "Extracted", icon: Check, className: "text-foreground [&>svg]:text-brand" },
   FAILED: { label: "Failed", icon: CircleAlert, className: "border-destructive/30 text-destructive" },
-  PROCESSING: { label: "Unfinished", icon: Clock, className: "text-muted-foreground" },
-} as const
-
-/**
- * Purpose: A small pill showing a receipt's status.
- * Called by: ReceiptResult and ReceiptHistory.
- * Data source: Receipt.status from the server.
- */
+}
 
 /**
  * Purpose: Show that a person saved a correction. The caller hides it when editedAt is null.
  * Called by: ReceiptResult and ReceiptHistory.
  * Data source: Receipt.editedAt from the API.
+ * Awaits: Nothing.
+ * Downstream calls: Badge.
  */
 export function EditedMark({ className }: { className?: string }) {
   return (
@@ -28,6 +29,13 @@ export function EditedMark({ className }: { className?: string }) {
   )
 }
 
+/**
+ * Purpose: A small pill showing a receipt's status (Queued, Reading receipt, Extracted, or Failed).
+ * Called by: ReceiptResult, ReceiptHistory, and ReceiptsPage (for PENDING/PROCESSING).
+ * Data source: Receipt.status from Postgres via GET /api/receipts or GET /api/receipts/:id.
+ * Awaits: Nothing.
+ * Downstream calls: Badge.
+ */
 export function ReceiptStatusBadge({ status, className }: { status: ReceiptStatus; className?: string }) {
   const { label, icon: Icon, className: tone } = STATUS[status]
   return (

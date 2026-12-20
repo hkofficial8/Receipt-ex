@@ -1,6 +1,6 @@
 /**
- * Purpose: Store and delete receipt images in the private Supabase Storage bucket.
- * Called by: the receipt service.
+ * Purpose: Store, download, sign, and delete receipt images in the private Supabase Storage bucket.
+ * Called by: the receipt service, and the future receipt worker (getObject).
  * Data source: SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY, and SUPABASE_STORAGE_BUCKET.
  * Awaits: One Storage HTTPS call, capped at 15 seconds.
  * Downstream calls: The Supabase Storage REST API. This file does not import Prisma or Gemini.
@@ -17,7 +17,7 @@ export const SIGNED_URL_SECONDS = 600;
 export class StorageError extends Error {
   /**
    * Purpose: Mark a storage failure without leaking keys or response bodies to callers.
-   * Called by: putObject and deleteObject.
+   * Called by: putObject, getObject, deleteObject, and createSignedUrl.
    * Data source: A safe message and the original error as cause when there is one.
    * Awaits: Nothing.
    * Downstream calls: None.
@@ -36,7 +36,7 @@ type StorageConfig = {
 
 /**
  * Purpose: Read storage settings once per call.
- * Called by: putObject and deleteObject.
+ * Called by: putObject, getObject, deleteObject, and createSignedUrl.
  * Data source: process.env. The bucket defaults to the existing private bucket named receipt.
  * Awaits: Nothing.
  * Downstream calls: None.
@@ -86,6 +86,42 @@ export async function putObject(input: {
 
   if (!response.ok) {
     throw new StorageError("Object storage upload failed");
+  }
+}
+
+/**
+ * Purpose: Download one private receipt image as a Buffer.
+ * Called by: the future receipt worker before calling extractReceipt. Not called in the request path in Phase A.
+ * Data source: The storage key and the service-role key from storageConfig.
+ * Awaits: The Storage download HTTP call and response body read, capped at 15 seconds.
+ * Downstream calls: GET /storage/v1/object/{bucket}/{key}.
+ * On timeout, non-2xx response, or body read failure, throws StorageError without exposing secrets.
+ */
+export async function getObject(key: string): Promise<Buffer> {
+  const config = storageConfig();
+  let response: Response;
+  try {
+    response = await fetch(objectUrl(config, key), {
+      method: "GET",
+      headers: {
+        Authorization: `Bearer ${config.serviceRoleKey}`,
+        apikey: config.serviceRoleKey,
+      },
+      signal: AbortSignal.timeout(STORAGE_TIMEOUT_MS),
+    });
+  } catch (error) {
+    throw new StorageError("Object storage download failed", error);
+  }
+
+  if (!response.ok) {
+    throw new StorageError("Object storage download failed");
+  }
+
+  try {
+    const bytes = await response.arrayBuffer();
+    return Buffer.from(bytes);
+  } catch (error) {
+    throw new StorageError("Object storage download failed", error);
   }
 }
 
@@ -204,8 +240,8 @@ function signUrl(config: StorageConfig, key: string): string {
 }
 
 /**
- * Purpose: Build the upload URL with each path segment encoded.
- * Called by: putObject.
+ * Purpose: Build the private object URL with each path segment encoded.
+ * Called by: putObject and getObject.
  * Data source: The storage config and the object key.
  * Awaits: Nothing.
  * Downstream calls: None.

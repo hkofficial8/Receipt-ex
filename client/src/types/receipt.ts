@@ -6,7 +6,7 @@
  * like "1.5" is not rounded. date is "YYYY-MM-DD" or null.
  */
 
-export type ReceiptStatus = "PROCESSING" | "DONE" | "FAILED"
+export type ReceiptStatus = "PENDING" | "PROCESSING" | "DONE" | "FAILED"
 
 export type ReceiptItem = {
   id: string

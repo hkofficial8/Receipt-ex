@@ -10,7 +10,7 @@
 
 import { retryableForCode } from "../extraction/extraction.errors.js";
 
-export type ReceiptStatusName = "PROCESSING" | "DONE" | "FAILED";
+export type ReceiptStatusName = "PENDING" | "PROCESSING" | "DONE" | "FAILED";
 
 export type ReceiptRecord = {
   id: string;

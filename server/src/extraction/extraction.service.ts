@@ -55,6 +55,33 @@ function assertSupportedImage(imageBytes: Buffer, mimeType: string): void {
 }
 
 /**
+ * Purpose: Log the raw Gemini HTTP status and message without changing the stored error code.
+ * Called by: extractReceipt, in the catch around requestReceiptExtraction, before the error is classified.
+ * Data source: The thrown SDK error. ApiError carries the HTTP status. Other errors carry a name and message.
+ * Awaits: Nothing.
+ * Downstream calls: console.error. The API key, image bytes, and request body are not logged.
+ */
+function logGeminiFailure(error: unknown): void {
+  if (error instanceof ApiError) {
+    console.error("Gemini request failed", {
+      status: error.status,
+      message: error.message,
+    });
+    return;
+  }
+
+  if (error instanceof Error) {
+    console.error("Gemini request failed", {
+      name: error.name,
+      message: error.message,
+    });
+    return;
+  }
+
+  console.error("Gemini request failed", { message: "unknown error" });
+}
+
+/**
  * Purpose: Map a Gemini SDK failure onto one extraction error code.
  * Called by: extractReceipt, in the catch around requestReceiptExtraction.
  * Data source: The thrown value from the SDK.
@@ -327,7 +354,7 @@ function consistencyWarnings(receipt: ExtractedReceipt): string[] {
  * Data source: imageBytes and mimeType. The key is read inside lib/gemini.ts.
  * Awaits: requestReceiptExtraction (Gemini HTTPS, up to 60 seconds).
  *   While that runs, Node's event loop stays free. Nothing is saved on failure.
- * Downstream calls: requestReceiptExtraction, classifyGeminiFailure, parseExtraction.
+ * Downstream calls: requestReceiptExtraction, logGeminiFailure, classifyGeminiFailure, parseExtraction.
  */
 export async function extractReceipt(
   imageBytes: Buffer,
@@ -345,6 +372,7 @@ export async function extractReceipt(
       timeoutMs: GEMINI_TIMEOUT_MS,
     });
   } catch (error) {
+    logGeminiFailure(error);
     throw classifyGeminiFailure(error);
   }
 

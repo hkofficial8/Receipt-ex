@@ -1,9 +1,10 @@
 /**
- * Purpose: Map HTTP for receipt list, detail, and upload. No Prisma, Storage, or Gemini calls live here.
+ * Purpose: Map HTTP for receipt list, detail, update, and async upload. No Prisma, Storage, Redis, or Gemini calls live here.
  * Called by: the receipts router in index.ts.
- * Data source: req.file, res.locals.sessionId, and the receipt service.
- * Awaits: The service methods. Upload waits through storage and Gemini because processUpload does.
- * Downstream calls: processUpload, listReceiptsForSession, getReceiptForSession.
+ * Data source: req.file, req.body, res.locals.sessionId, and the receipt service.
+ * Awaits: The service methods. Upload waits on storage (up to 15 s), the Postgres insert, and fail-fast enqueue (~3 s);
+ *   it does not wait on Gemini, which runs later in the worker.
+ * Downstream calls: processUpload, listReceiptsForSession, getReceiptForSession, updateReceiptForSession.
  */
 
 import type { NextFunction, Request, Response } from "express";
@@ -22,31 +23,25 @@ import {
   type UpdateReceiptResult,
 } from "./receipt.update.js";
 
-const INCOMPLETE_MESSAGE = "The receipt was saved, but its final result could not be stored";
 const NOT_SAVED_MESSAGE = "Failed to store the receipt";
 const UPDATE_FAILED_MESSAGE = "Could not save the correction";
 
 /**
- * Purpose: Turn a processUpload result into a status code and body.
+ * Purpose: Turn a processUpload result into an HTTP status code and body.
  * Called by: createReceipt, and by unit tests.
- * Data source: The service result. created includes the receipt. incomplete includes the id.
+ * Data source: The service result. queued includes the receipt id and PENDING status.
  *   not_saved has no id, because no row exists.
  * Awaits: Nothing.
  * Downstream calls: None.
  */
 export function uploadResponse(result: ProcessUploadResult): {
-  statusCode: 201 | 500;
-  body: ReceiptJson | { error: string; id: string; status: "PROCESSING" } | { error: string };
+  statusCode: 202 | 500;
+  body: { id: string; status: "PENDING" } | { error: string };
 } {
-  if (result.outcome === "created") {
-    return { statusCode: 201, body: result.receipt };
-  }
-
-  if (result.outcome === "incomplete") {
+  if (result.outcome === "queued") {
     return {
-      statusCode: 500,
+      statusCode: 202,
       body: {
-        error: INCOMPLETE_MESSAGE,
         id: result.id,
         status: result.status,
       },
@@ -103,14 +98,6 @@ export async function getReceipt(req: Request, res: Response): Promise<void> {
   }
 }
 
-/**
- * Purpose: Accept an image and return the saved receipt, or an error that says whether a row exists.
- * Called by: POST /api/receipts, after uploadImage.
- * Data source: req.file from Multer, and the session id.
- * Awaits: processUpload. That waits on storage, the insert, Gemini for up to 60 seconds, and the final save.
- *   The browser's request stays open. A spinner belongs on the client during this wait.
- * Downstream calls: processUpload, then uploadResponse.
- */
 /**
  * Purpose: Turn an update result into a status code and body.
  * Called by: updateReceipt, and by unit tests.
@@ -182,6 +169,15 @@ export async function updateReceipt(req: Request, res: Response): Promise<void> 
   }
 }
 
+/**
+ * Purpose: Accept an uploaded receipt image, save and enqueue it, and return 202 with { id, status: "PENDING" }.
+ * Called by: POST /api/receipts, after uploadImage.
+ * Data source: req.file from Multer, and the session id from res.locals.
+ * Awaits: processUpload. That waits on storage (up to 15 seconds), the Postgres insert, and enqueueReceipt
+ *   (fail-fast, about 3 seconds). It does not wait on Gemini, so the browser is no longer held open for up to 60 seconds;
+ *   Gemini runs later in the worker.
+ * Downstream calls: processUpload, then uploadResponse.
+ */
 export async function createReceipt(req: Request, res: Response): Promise<void> {
   const file = req.file;
   if (!file) {

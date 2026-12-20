@@ -10,14 +10,14 @@ type ProcessingCardProps = {
 }
 
 /**
- * Purpose: What the user sees while POST /api/receipts is open.
- * Called by: UploadPage, while POST /api/receipts is open.
+ * Purpose: What the user sees while POST /api/receipts is in flight.
+ * Called by: UploadPage (via Workspace) while the browser waits for HTTP 202.
  * Data source: The chosen File and its local preview URL.
- * Awaits: Nothing itself. The request is in flight in useReceiptUpload. The server is storing
- *   the image, then waiting on Gemini, for up to about a minute. There is no real progress
- *   signal from the server, so this shows a spinner and honest text instead of a percentage.
+ * Awaits: Nothing itself. useReceiptUpload is awaiting POST /api/receipts, which stores the image,
+ *   inserts a PENDING row, and enqueues the job (no longer waiting on Gemini).
+ * Downstream calls: ReceiptPreview, Card, Skeleton, formatBytes.
  *
- * The layout matches ReceiptResult, so the skeleton rows sit where the real fields will appear.
+ * The layout matches ReceiptResult, so the transition into /receipts/:id stays visually steady.
  */
 export function ProcessingCard({ file, previewUrl }: ProcessingCardProps) {
   return (
@@ -28,9 +28,9 @@ export function ProcessingCard({ file, previewUrl }: ProcessingCardProps) {
         <div className="flex items-start gap-3.5 border-b px-6 py-5" role="status" aria-live="polite">
           <Loader2 className="mt-0.5 size-[18px] shrink-0 animate-spin text-brand" strokeWidth={2} aria-hidden />
           <div className="min-w-0">
-            <p className="text-sm font-medium tracking-tight">Reading your receipt</p>
+            <p className="text-sm font-medium tracking-tight">Uploading your receipt</p>
             <p className="mt-1 text-[13px] leading-relaxed text-muted-foreground">
-              Uploading the image and extracting details. This can take up to a minute.
+              Saving the image and adding it to the extraction queue.
             </p>
             {file !== null && (
               <p className="mt-2 truncate text-xs text-muted-foreground/80">

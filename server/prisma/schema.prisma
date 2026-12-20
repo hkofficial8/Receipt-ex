@@ -12,8 +12,9 @@ datasource db {
   provider = "postgresql"
 }
 
-/// How far synchronous processing got. PENDING is intentionally absent until a queue exists.
+/// Receipt lifecycle status. PENDING waits in the queue until a worker claims it.
 enum ReceiptStatus {
+  PENDING
   PROCESSING
   DONE
   FAILED
@@ -33,8 +34,10 @@ model Receipt {
   updatedAt DateTime      @updatedAt
   /// Storage object key inside the private receipts bucket. Not a public URL.
   imagePath String
-  /// PROCESSING until extraction is saved. FAILED keeps the image for a later retry.
-  status    ReceiptStatus @default(PROCESSING)
+  /// Uploaded image MIME type (for example image/jpeg), needed by the worker when reading bytes from storage.
+  mimeType  String
+  /// PENDING until a worker claims the job, then PROCESSING until DONE or FAILED.
+  status    ReceiptStatus @default(PENDING)
   /// ExtractionError code when status is FAILED. Null otherwise.
   errorCode String?
   /// Anonymous browser id from the receipt_session cookie. Not a user account.
@@ -46,6 +49,7 @@ model Receipt {
   items ReceiptItem[]
 
   @@index([sessionId])
+  @@index([status, createdAT])
 }
 
 model ReceiptItem {
