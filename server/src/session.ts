@@ -6,8 +6,10 @@
  * Downstream calls: None. Routes read the id from res.locals.sessionId.
  *
  * The id is the receipt owner in Phase 1. It is not a user account.
- * httpOnly keeps JavaScript from reading it. SameSite=Lax sends it on
- * same-site fetches from the Vite app to this API.
+ * httpOnly keeps JavaScript from reading it.
+ * Locally, SameSite=Lax is enough because the Vite app and API are same-site.
+ * In production the Vercel site and Render API are different sites, so the
+ * cookie must be SameSite=None and Secure or the browser will not send it.
  */
 
 import { randomUUID } from "node:crypto";
@@ -66,9 +68,11 @@ export function attachSession(req: Request, res: Response, next: NextFunction): 
   const existing = readSessionCookie(req.header("cookie"));
   const sessionId = existing ?? randomUUID();
   res.locals.sessionId = sessionId;
+  const isProduction = process.env.NODE_ENV === "production";
   res.cookie(SESSION_COOKIE, sessionId, {
     httpOnly: true,
-    sameSite: "lax",
+    sameSite: isProduction ? "none" : "lax",
+    secure: isProduction,
     path: "/",
     maxAge: HUNDRED_EIGHTY_DAYS_MS,
   });

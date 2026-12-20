@@ -6,6 +6,8 @@
   "main": "index.js",
   "scripts": {
     "dev": "tsx watch src/index.ts",
+    "build": "prisma generate",
+    "start": "prisma migrate deploy && tsx src/index.ts",
     "test": "tsx --test src/utils/money.test.ts src/lib/storage.test.ts src/extraction/extraction.parse.test.ts src/session.test.ts src/receipts/receipt.presenter.test.ts src/receipts/receipt.service.test.ts src/receipts/receipt.update.test.ts src/receipts/receipts.controller.test.ts src/queue/receipt.worker.test.ts src/queue/recovery.test.ts ../client/src/lib/money.test.ts",
     "extract:try": "tsx scripts/try-extraction.ts"
   },
@@ -23,6 +25,8 @@
     "ioredis": "^6.2.0",
     "multer": "^2.4.0",
     "pg": "^8.23.1",
+    "prisma": "^7.10.0",
+    "tsx": "^4.23.15",
     "zod": "^4.6.6"
   },
   "devDependencies": {
@@ -31,8 +35,6 @@
     "@types/multer": "^2.3.0",
     "@types/node": "^26.6.5",
     "@types/pg": "^8.23.1",
-    "prisma": "^7.10.0",
-    "tsx": "^4.23.15",
     "typescript": "^7.0.2"
   }
 }

@@ -10,7 +10,18 @@ import { attachSession } from "./session.js";
 
 const app = express();
 const PORT = Number(process.env.PORT) || 3000;
-const CONFIGURED_ORIGIN = process.env.CLIENT_ORIGIN ?? "http://localhost:5173";
+// FRONTEND_URL is the production name. CLIENT_ORIGIN stays as a local fallback.
+const CONFIGURED_ORIGIN =
+  process.env.FRONTEND_URL ?? process.env.CLIENT_ORIGIN ?? "http://localhost:5173";
+
+/**
+ * Purpose: Trust the first proxy hop so Express sees the original HTTPS request.
+ * Called by: Express itself, when reading req.secure and req.protocol.
+ * Data source: The X-Forwarded-* headers Render adds in front of this process.
+ * Awaits: Nothing.
+ * Downstream calls: None. Without this, a Secure cookie can be dropped behind Render's TLS proxy.
+ */
+app.set("trust proxy", 1);
 
 /**
  * Purpose: Decide whether this browser origin may read API responses that carry the session cookie.
@@ -21,7 +32,7 @@ const CONFIGURED_ORIGIN = process.env.CLIENT_ORIGIN ?? "http://localhost:5173";
  *
  * Vite starts on 5173 and moves to 5174, 5175, and so on when the port is taken.
  * With credentials, the header must match the page origin character for character, so a
- * localhost port other than 5173 is still allowed. CLIENT_ORIGIN covers the deployed site.
+ * localhost port other than 5173 is still allowed. FRONTEND_URL covers the deployed site.
  */
 function isAllowedOrigin(origin: string | undefined): boolean {
   if (origin === undefined || origin === CONFIGURED_ORIGIN) {
@@ -84,8 +95,8 @@ try {
   console.error("Receipt recovery could not start; HTTP server will still listen", error);
 }
 
-const server = app.listen(PORT, () => {
-  console.log(`Server is running at http://localhost:${PORT}`);
+const server = app.listen(PORT, "0.0.0.0", () => {
+  console.log(`Server is running on 0.0.0.0:${PORT}`);
 });
 
 let shuttingDown = false;
