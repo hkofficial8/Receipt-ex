@@ -1,6 +1,9 @@
 # Receipt Extractor
 
-Upload a photo of a receipt. The server stores the image in a private bucket, asks Gemini to read it, validates the answer with Zod, and saves the merchant, date, subtotal, tax, total, and line items to Postgres. The history page shows each saved receipt next to its original image, and a finished receipt can be corrected by hand.
+Upload a receipt photo. The app stores the image, reads merchant, date, totals, and line items in the background, and shows the result next to the original receipt.
+
+**Live Demo:** `[Vercel URL]`  
+**API Health:** `[Render URL]/api/health`
 
 ## Tech stack
 
@@ -8,154 +11,115 @@ Upload a photo of a receipt. The server stores the image in a private bucket, as
 |---|---|
 | Frontend | React 19, Vite, TypeScript, Tailwind CSS v4, shadcn/ui, React Router |
 | Backend | Node.js, Express 5, TypeScript |
-| Database | Supabase PostgreSQL through Prisma ORM |
+| Database | PostgreSQL through Prisma ORM |
 | Image storage | Supabase Storage, private bucket |
-| Receipt extraction | Google Gemini vision API (`@google/genai`) |
+| Job queue | BullMQ on Redis |
+| Receipt extraction | Google Gemini vision API |
 | Validation | Zod |
 | File upload | Multer, in memory, 5 MB limit |
-| Processing | Synchronous. The upload request waits for Gemini. No queue yet. |
 
-## Features
-
-- **Upload with checks in two places.** JPEG, PNG, WebP, HEIC, or HEIF, up to 5 MB. The browser rejects a bad file before upload. The server checks again, because the browser check can be bypassed.
-- **Honest waiting state.** A spinner and local preview stay up while the server stores the image and waits on Gemini, for up to about a minute. There is no fake progress bar.
-- **Structured extraction.** Gemini gets an explicit JSON schema. Zod checks the reply, and printed rupee amounts are converted to integer paise with string math, not floating point.
-- **Classified failures.** Timeouts, rate limits, empty replies, bad JSON, and schema failures each get their own code and a retryable flag. A failed receipt is still saved and shown as `FAILED`, with a plain-language reason.
-- **Private history per browser.** An anonymous httpOnly `receipt_session` cookie owns every receipt. List, detail, and edit all filter on it, and another browser gets 404, even for a guessed id.
-- **History and detail page.** `/receipts/:id` shows the list on the left and the selected receipt on the right on desktop, and one at a time on mobile. Refresh reopens the same receipt.
-- **Private images with short-lived links.** The bucket stays private. After the ownership check, the detail API signs one image link that expires in 10 minutes. The service-role key never reaches the browser.
-- **Edit and save.** Merchant, date, line items (add, remove, edit), subtotal, tax, and total can be corrected on a `DONE` receipt. Cancel discards the draft. Save writes everything in one transaction.
-- **Edited indicator.** A nullable `editedAt` column is set only by a successful correction, so the Edited mark survives refresh. It is separate from `updatedAt`, which also changes when extraction finishes.
-- **No invented totals.** Editing a line does not recalculate subtotal, tax, or total. If the lines disagree with the subtotal, the form shows a note and changes nothing.
-- **Safe partial failure.** If Gemini succeeds but the final database write fails, the API returns 500 with the receipt id. The upload page says "Result not stored" and offers to open or reload that receipt instead of reporting success.
-- **Dark and light themes.**
-
-## Architecture
+## How it works
 
 ```mermaid
 flowchart LR
-  Browser["Browser: React app"]
+  Browser["React Vite app"]
   API["Express API"]
-  DB["Supabase Postgres"]
-  Bucket["Supabase Storage, private bucket"]
-  Gemini["Gemini vision API"]
+  Storage["Supabase Storage"]
+  DB["PostgreSQL via Prisma"]
+  Queue["BullMQ and Redis"]
+  Worker["Background worker"]
+  Gemini["Gemini API"]
+  Recovery["Stale-job recovery"]
 
-  Browser -->|"POST, GET, PATCH /api/receipts with session cookie"| API
-  API -->|"Prisma"| DB
-  API -->|"upload, delete, sign URL"| Bucket
-  API -->|"image bytes and JSON schema"| Gemini
-  Browser -->|"signed image URL"| Bucket
+  Browser -->|"POST /api/receipts"| API
+  API -->|"store image"| Storage
+  API -->|"insert PENDING row"| DB
+  API -->|"enqueue receiptId"| Queue
+  API -->|"202 Accepted"| Browser
+  Queue --> Worker
+  Worker -->|"download image"| Storage
+  Worker -->|"read receipt"| Gemini
+  Worker -->|"save DONE or FAILED"| DB
+  Browser -->|"poll GET /api/receipts/:id"| API
+  Recovery -->|"requeue PENDING or PROCESSING older than 2 minutes"| Queue
 ```
 
-### Upload flow
+1. The browser sends the image. The API stores it, inserts a `PENDING` row, and puts a job on Redis.
+2. The API returns `202 Accepted` with the receipt id. It does not wait for Gemini.
+3. A worker downloads the image, extracts the fields, and saves `DONE` or `FAILED`. The receipts page polls every 2 seconds until that status arrives.
 
-```mermaid
-sequenceDiagram
-  participant Browser
-  participant Multer as receipts/upload
-  participant Service as receipt.service
-  participant Storage as lib/storage
-  participant DB as Postgres
-  participant Gemini as extraction.service
+The worker runs in the same Node process as the API. Recovery also runs in that process: once at startup, then every 5 minutes.
 
-  Browser->>Multer: POST /api/receipts image
-  Multer-->>Browser: 400 if wrong type or over 5 MB
-  Multer->>Service: buffer
-  Service->>Storage: putObject
-  Service->>DB: insert PROCESSING
-  Service->>Gemini: extractReceipt buffer
-  Note over Service,Gemini: Request stays open, up to about 60 seconds
-  alt extraction succeeds
-    Service->>DB: save DONE and line items
-    Service-->>Browser: 201 DONE
-  else extraction fails
-    Service->>DB: save FAILED and error code
-    Service-->>Browser: 201 FAILED
-  else final write fails twice
-    Service-->>Browser: 500 with receipt id
-  end
-```
+## Key engineering decisions
 
-1. Multer rejects a missing, oversized, or wrong-type file with 400. Nothing is stored.
-2. The image goes to the private bucket, then a `PROCESSING` row is inserted. If the insert fails, the image is deleted and Gemini is not called.
-3. Gemini reads the buffer that is already in memory. The HTTP request stays open meanwhile.
-4. The outcome is saved as `DONE` or `FAILED`. A 201 sends the browser to `/receipts/:id`.
+### Fast, non-blocking uploads
 
-### Status lifecycle
+Gemini can take up to about 60 seconds. Holding the upload request open for that whole call made the page wait on a spinner with no receipt id yet.
 
-```mermaid
-stateDiagram-v2
-  [*] --> PROCESSING: image stored, row inserted
-  PROCESSING --> DONE: extraction saved
-  PROCESSING --> FAILED: ExtractionError saved
-  DONE --> DONE: user correction sets editedAt
-```
+`POST /api/receipts` now waits only for the image store, the database insert, and the Redis enqueue. It returns `202` with `{ id, status: "PENDING" }`. The browser opens `/receipts/:id` and polls. Extraction happens after the HTTP response.
 
-A row that stays `PROCESSING` means the final write never finished. The UI shows it as unfinished, not as a result.
+### Preventing duplicate jobs
 
-### Data model
+The same receipt can be queued twice if recovery runs while a job is already waiting, or if a retry is scheduled.
 
-```mermaid
-erDiagram
-  Receipt ||--o{ ReceiptItem : has
-  Receipt {
-    string id PK
-    string merchant
-    datetime date
-    int subtotal "paise"
-    int tax "paise"
-    int total "paise"
-    enum status "PROCESSING, DONE, FAILED"
-    string errorCode
-    string imagePath "private bucket key"
-    string sessionId "anonymous owner"
-    datetime editedAt "null until corrected"
-    datetime createdAT
-    datetime updatedAt
-  }
-  ReceiptItem {
-    string id PK
-    string name
-    decimal quantity
-    int price "paise"
-    string receiptId FK
-  }
-```
+Each BullMQ job uses the receipt id as its job id. If a job for that id is already waiting, delayed, or running, enqueue does nothing. If a leftover completed or failed job is still in Redis, it is removed and a fresh job is added. That is idempotent enqueue: sending the same receipt id twice does not start two extractions.
 
-Money is stored as integer paise (100 paise = 1 rupee) so amounts are exact. Quantity stays decimal because weights such as 1.5 kg are real.
+### Smart error handling and retries
 
-## API
+Some Gemini failures are temporary. Timeouts (`GEMINI_TIMEOUT`), rate limits, and 5xx / unavailable responses (`GEMINI_UNAVAILABLE`, including HTTP 503) are marked retryable. Schema failures and rejected requests are not.
 
-All routes use the `receipt_session` cookie. Missing and not-owned receipts both return 404.
+The queue allows 3 attempts. After a retryable failure, the worker sets the row back to `PENDING` and BullMQ waits before the next try. The wait grows after each failure: 10 seconds, then longer. That delay is exponential backoff. It gives Gemini time to recover instead of retrying immediately.
 
-| Method | Path | Purpose |
-|---|---|---|
-| `GET` | `/api/health` | Server is up |
-| `POST` | `/api/receipts` | Upload an image (`image` field). 201 `DONE` or `FAILED`, 400 for a bad file, 500 with an id when the row exists but the result was not stored |
-| `GET` | `/api/receipts` | This browser's receipts, newest first |
-| `GET` | `/api/receipts/:id` | One receipt plus a 10-minute signed `imageUrl` |
-| `PATCH` | `/api/receipts/:id` | Save a correction. Strict body in integer paise. 400 invalid, 404 not found, 409 not `DONE`, 500 write failed |
+On a permanent error, or on the last failed attempt, the worker saves `FAILED` and the error code. Permanent errors also tell BullMQ to stop retrying.
 
-## Project structure
+### Stale-job recovery
 
-```text
-client/                 React + Vite app
-  src/pages/            upload-page, receipts-page
-  src/components/       dropzone, history list, result, editor, error states, shadcn/ui
-  src/hooks/            upload state machine, history list, theme
-  src/lib/              api client, money parsing, formatting
-server/                 Express API
-  src/receipts/         routes, upload, service, update, presenter
-  src/extraction/       Gemini call, schemas, error codes
-  src/lib/              prisma, storage, gemini clients
-  src/utils/            rupee string to paise
-  prisma/               schema and migrations
-DEV_LOG.md              decisions, tradeoffs, and errors, feature by feature
-```
+If Redis is down during upload, or the server restarts mid-job, a row can sit in `PENDING` or `PROCESSING` with no live worker.
 
-## Running locally
+Recovery looks for those statuses when `createdAT` is older than 2 minutes, then tries to enqueue each id again. Enqueue still skips a job that is already waiting or running, so a slow but healthy job is left alone. If enqueue failed during upload, the API still returns `202` because the row and image already exist. Recovery is what puts that receipt back on the queue later.
 
-Requirements: Node.js, a Supabase project with a private Storage bucket, and a Gemini API key.
+### Failure paths covered by tests
+
+The automated tests use fakes for Storage, Postgres, Redis, and Gemini. They check:
+
+- Upload still returns queued / `PENDING` when enqueue throws, and the stored image is kept.
+- A retryable error before the last attempt resets the row to `PENDING`.
+- A final `GEMINI_TIMEOUT` attempt saves `FAILED` with that error code.
+- A non-retryable schema error saves `FAILED` even when attempts remain.
+- Recovery selects rows older than 2 minutes and continues if one enqueue fails.
+
+Those tests do not start a real Redis server or call Gemini.
+
+### Data accuracy and safety
+
+- Money is stored as integer paise (100 paise = 1 rupee). Printed amounts are converted with string math, not floating point.
+- Gemini output is checked with Zod before anything is saved. A bad payload is not written as a finished receipt.
+- Uploads accept JPEG, PNG, WebP, HEIC, or HEIF, up to 5 MB. The browser checks first; the server checks again.
+- Images stay in a private bucket. The detail API returns a signed link that expires in 10 minutes. The storage key never goes to the browser.
+- Each browser gets an anonymous httpOnly `receipt_session` cookie. List, detail, and edit only see that session's rows. A guessed id returns 404.
+- Row Level Security is on for the app tables, and the public Supabase browser roles cannot read them.
+- `PATCH` accepts a strict body. Receipt id, owner, image path, and status cannot be edited.
+
+## API overview
+
+Receipt routes use the `receipt_session` cookie. Missing and not-owned receipts both return 404.
+
+| Method | Route | Status | Description |
+|---|---|---|---|
+| `GET` | `/api/health` | 200 | Server is up |
+| `POST` | `/api/receipts` | 202 | Image stored and queued. Body: `{ id, status: "PENDING" }` |
+| `POST` | `/api/receipts` | 400 | Missing file, wrong type, or over 5 MB |
+| `POST` | `/api/receipts` | 500 | Image or row could not be saved |
+| `GET` | `/api/receipts` | 200 | This browser's receipts, newest first |
+| `GET` | `/api/receipts/:id` | 200 | One receipt, plus a 10-minute signed `imageUrl` |
+| `GET` | `/api/receipts/:id` | 404 | Missing, or owned by another browser |
+| `PATCH` | `/api/receipts/:id` | 200 | Save a correction on a `DONE` receipt |
+| `PATCH` | `/api/receipts/:id` | 400 | Invalid correction body |
+| `PATCH` | `/api/receipts/:id` | 409 | Receipt is not `DONE` |
+
+## Local development
+
+Prerequisites: Node.js, a PostgreSQL database, Redis, a private Supabase Storage bucket, and a Gemini API key.
 
 ```bash
 npm install
@@ -163,7 +127,16 @@ npm --prefix server install
 npm --prefix client install
 ```
 
-Copy `server/.env.example` to `server/.env` and fill in `DATABASE_URL`, `GEMINI_API_KEY`, `SUPABASE_URL`, and `SUPABASE_SERVICE_ROLE_KEY`. Copy `client/.env.example` to `client/.env` if the API is not on `http://localhost:3000`.
+Copy the example env files and fill in real values locally. Do not commit `.env`.
+
+```bash
+copy server\.env.example server\.env
+copy client\.env.example client\.env
+```
+
+On macOS or Linux, use `cp` instead of `copy`.
+
+`server/.env` needs `DATABASE_URL`, `GEMINI_API_KEY`, `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY`, and `REDIS_URL`. `client/.env` needs `VITE_API_URL` (default `http://localhost:3000`).
 
 ```bash
 cd server
@@ -173,38 +146,12 @@ cd ..
 npm run dev
 ```
 
-The API runs on `http://localhost:3000` and the app on `http://localhost:5173`.
+The API listens on `http://localhost:3000`. The app listens on `http://localhost:5173`. Redis must be reachable at `REDIS_URL` or jobs will not start; recovery will retry queued rows after 2 minutes.
 
-## Tests
+Run the test suite:
 
 ```bash
 npm --prefix server test
 ```
 
-Unit tests cover rupee-to-paise conversion, Gemini output parsing and rejection, the session cookie, the upload lifecycle and its failure paths, ownership filters, the presenter hiding `sessionId` and `imagePath`, signed URL parsing, the PATCH validation and ownership rules, and the client's rupee input conversion.
-
-## Security notes
-
-- Keys live only in `server/.env` and are read only on the server. The browser receives a signed image link, never the service-role key.
-- Row Level Security is enabled and the browser roles are revoked on app tables, so the public Supabase Data API cannot read receipts.
-- The PATCH body is a strict schema. Receipt id, owner, image path, and status cannot be written.
-
-## Changelog
-
-### 2026-10-16 — History page, private images, and corrections
-- **Added**: `/receipts/:id` history and detail page, 10-minute signed image links, edit and save for finished receipts, `editedAt` and the Edited mark, `PATCH /api/receipts/:id`.
-- **Changed**: A 201 upload opens the saved receipt instead of showing the result on the upload page. A 500 with an id stays on the upload page as "Result not stored".
-
-### 2026-10-16 — Frontend
-- **Added**: Upload page with drag and drop, browser-side file checks, processing state, result view, history list, error states, dark and light themes.
-
-### 2026-10-12 — Synchronous processing
-- **Added**: `POST /api/receipts`, private Storage upload, `PROCESSING`/`DONE`/`FAILED` status, anonymous session cookie, session-scoped list and detail.
-
-### 2026-10-12 — Extraction service
-- **Added**: Gemini extraction with an explicit JSON schema, Zod validation, integer paise, classified extraction errors.
-
-## Roadmap
-
-- Background processing: return 202 immediately, process the receipt in a queue worker, and poll the status field.
-- Deploy the client and API, and add a demo GIF.
+Tests cover money conversion, Gemini output parsing, the session cookie, upload and enqueue failure paths, ownership filters, receipt updates, worker retries, and stale-job recovery.
