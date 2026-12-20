@@ -2,8 +2,8 @@
 
 Upload a receipt photo. The app stores the image, reads merchant, date, totals, and line items in the background, and shows the result next to the original receipt.
 
-**Live Demo:** `[Vercel URL]`  
-**API Health:** `[Render URL]/api/health`
+**Live Demo:** https://receipt-ex.vercel.app  
+**API Health:** https://receipt-ex-api.onrender.com/api/health
 
 ## Tech stack
 
